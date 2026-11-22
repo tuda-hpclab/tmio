@@ -91,22 +91,67 @@ TMIO_FORWARD_DECL(lio_listio64, int, (int mode, struct aiocb64 *const aiocb_list
 // plain C symbol these globals actually have.
 extern long double EMPI_DESIRED_BW_IWRITE;
 extern long double EMPI_DESIRED_BW_IREAD;
+extern long double EMPI_SCALE_BW_IWRITE;
+extern long double EMPI_SCALE_BW_IREAD;
+extern long int EMPI_IOBLOCK;
 #endif
+
+#include <memory>
+#include <atomic>
+#include <algorithm>
+#include <climits>
 
 namespace tmio_posix_aio
 {
     struct CompletionState
     {
         bool done = false;
-        int res = 0; // >=0: bytes transferred; <0: -errno
+        long long res = 0; // >=0: bytes transferred; <0: -errno
     };
 
 #ifdef BW_LIMIT
-    struct SubmitMeta
+    // Submission-time pacing, mirroring the bw-limit MPICH's ROMIO patch
+    // (control_bw_operation in async_io_funcs.c): a request is split into
+    // sub-requests of EMPI_IOBLOCK bytes, and sub-request i may not start
+    // before t0 + (bytes before it) / bw. Unlike sleeping once after the whole
+    // request, this flattens the *instantaneous* transfer rate seen by the
+    // storage, not just the request's average.
+    //
+    // The schedule is handed to the kernel as one linked SQE chain
+    //   [T0 ->] W0 -> T1 -> W1 -> T2 -> ... -> W(n-1) -> Tn
+    // (T0 only when the request must wait for earlier ones; see next_slot)
+    // where Ti is an IORING_OP_TIMEOUT with an absolute CLOCK_MONOTONIC
+    // deadline. Absolute deadlines make a slow chunk eat into the next wait
+    // (same effect as ROMIO's time_excess carry-over), and the chain progresses
+    // inside the kernel without needing a helper thread or the application to
+    // poll. The trailing Tn keeps the old contract that completion becomes
+    // observable at the target duration. IORING_TIMEOUT_ETIME_SUCCESS (Linux
+    // >= 5.16) stops an expiring timer from severing the chain; a failed or
+    // short chunk, or a cancel, still severs it (remaining links complete with
+    // -ECANCELED).
+    //
+    // user_data: chunk SQEs carry the PacedOp*, timer SQEs carry PacedOp*|1.
+    struct PacedOp
     {
-        double submit_time;
-        bool is_write;
+        struct aiocb *cb = nullptr;
+        unsigned outstanding = 0; // CQEs still expected for this chain
+        long long total = 0;      // bytes moved by completed chunks
+        int first_err = 0;        // first real (non link-severing) error, as -errno
+        bool user_canceled = false;
+        bool is_write = false;
+        long long slot_end_ns = 0; // end of this request's slot on the shared timeline
+        std::vector<struct __kernel_timespec> deadlines; // must outlive submission
     };
+
+    // Default sub-request size when EMPI_IOBLOCK is unset (matches the 200 kB
+    // TMIO's Bw_limit sets for the MPICH path).
+    inline constexpr long long kDefaultChunkBytes = 200'000;
+    // Upper bound on sub-requests per request; larger requests get larger
+    // chunks so a chain (2 SQEs per chunk) always fits the submission queue.
+    inline constexpr unsigned kMaxChunks = 256;
+    inline constexpr unsigned kRingEntries = 1024;
+#else
+    inline constexpr unsigned kRingEntries = 64;
 #endif
 
     // NOTE: thread_local, same limitation as tmio::in_mpi_io_call (see
@@ -119,7 +164,8 @@ namespace tmio_posix_aio
         std::unordered_map<const struct aiocb *, CompletionState> completions;
         std::unordered_set<struct aiocb *> pending; // submitted, not yet completed -- for aio_cancel
 #ifdef BW_LIMIT
-        std::unordered_map<const struct aiocb *, SubmitMeta> submit_meta;
+        std::unordered_map<const PacedOp *, std::unique_ptr<PacedOp>> paced_ops; // in-flight paced chains
+        std::unordered_map<const struct aiocb *, PacedOp *> paced_by_cb;
 #endif
 
         ~RingContext()
@@ -131,11 +177,33 @@ namespace tmio_posix_aio
 
     inline thread_local RingContext ring_ctx;
 
+    // Whether io_uring can be used at all in this process. Sites may disable
+    // it (kernel.io_uring_disabled = 2, e.g. Lichtenberg II); then every POSIX
+    // AIO call goes to glibc as without BW_LIMIT_POSIX_AIO, so tracing keeps
+    // working and only POSIX-level bandwidth limiting is lost. Probed once;
+    // the answer is fixed for the process so an aiocb never mixes backends.
+    inline bool available()
+    {
+        static const bool ok = []
+        {
+            struct io_uring probe{};
+            int rc = tmio_real_io_uring_queue_init(1, &probe, 0);
+            if (rc < 0)
+            {
+                fprintf(stderr, "TMIO > io_uring unavailable (%s); POSIX AIO uses glibc, without POSIX-level bandwidth limiting\n", strerror(-rc));
+                return false;
+            }
+            io_uring_queue_exit(&probe);
+            return true;
+        }();
+        return ok;
+    }
+
     inline void ensure_ring_initialized()
     {
         if (ring_ctx.initialized)
             return;
-        int rc = tmio_real_io_uring_queue_init(64, &ring_ctx.ring, 0);
+        int rc = tmio_real_io_uring_queue_init(kRingEntries, &ring_ctx.ring, 0);
         if (rc < 0)
         {
             fprintf(stderr, "TMIO > failed to initialize io_uring for POSIX AIO emulation: %s\n", strerror(-rc));
@@ -143,68 +211,104 @@ namespace tmio_posix_aio
         }
         ring_ctx.initialized = true;
     }
-
 #ifdef BW_LIMIT
-    // Mirrors the reference bw-limit MPICH's ROMIO patch (async_io_funcs.c's
-    // WriteContig/ReadContig): let the transfer run at full speed, then sleep
-    // out the remainder of the target duration before the completion becomes
-    // observable to aio_error/aio_return/aio_suspend.
-    // ponytail: unlike the reference, there's no time_excess carry-over
-    // between requests to compensate a slow request with a shorter sleep on
-    // the next one -- each request is paced independently. Upgrade if bursty
-    // completions show a systematic overshoot above the target bandwidth.
-    inline void pace_on_completion(const struct aiocb *aiocbp, int res)
+    // Effective target bandwidth (bytes/s) for this transaction, or 0 for
+    // "don't pace". Same inputs ROMIO's control_bw_operation uses.
+    inline long double target_bw(bool is_write)
     {
-        if (res < 0)
-            return; // failed transfer; nothing meaningful to pace
-
-        auto it = ring_ctx.submit_meta.find(aiocbp);
-        if (it == ring_ctx.submit_meta.end())
-            return;
-        double submit_time = it->second.submit_time;
-        bool is_write = it->second.is_write;
-        ring_ctx.submit_meta.erase(it);
-
         // Transactions with no MPI-IO in their call chain always pace here
         // regardless of BW_LIMIT_LAYER; only skip when MPI-IO's own ROMIO
-        // patch already paced this one (see ioflags.h's BW_LIMIT_LAYER doc).
+        // patch already paces this one (see ioflags.h's BW_LIMIT_LAYER doc).
         if (tmio::in_mpi_io_call && BW_LIMIT_LAYER == 0)
-            return;
+            return 0.0L;
+        long double bw = is_write ? EMPI_DESIRED_BW_IWRITE * EMPI_SCALE_BW_IWRITE
+                                  : EMPI_DESIRED_BW_IREAD * EMPI_SCALE_BW_IREAD;
+        return bw > 0.0L ? bw : 0.0L;
+    }
 
-        long double desired_bw = is_write ? EMPI_DESIRED_BW_IWRITE : EMPI_DESIRED_BW_IREAD;
-        if (desired_bw <= 0.0L)
-            return;
+    inline struct __kernel_timespec to_kts(long double seconds)
+    {
+        struct __kernel_timespec ts;
+        ts.tv_sec = static_cast<long long>(seconds);
+        ts.tv_nsec = static_cast<long long>((seconds - static_cast<long double>(ts.tv_sec)) * 1e9L);
+        if (ts.tv_nsec >= 1'000'000'000LL)
+        {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1'000'000'000LL;
+        }
+        return ts;
+    }
 
-        double run_time = MPI_Wtime() - submit_time;
-        double target_time = static_cast<double>(res) / static_cast<double>(desired_bw);
-        double remaining = target_time - run_time;
-        if (remaining > 0.0)
-            usleep(static_cast<useconds_t>(remaining * 1'000'000.0));
+    // Folds one CQE of a paced chain into its PacedOp. Returns the aiocb whose
+    // request just finished (all chain CQEs seen), or nullptr if still running.
+    inline struct aiocb *record_paced(PacedOp *op, bool is_timer, int res)
+    {
+        if (res == -ECANCELED)
+        {
+            // Either an explicit aio_cancel, or the chain was severed after a
+            // short/failed chunk; only the former is the request's error.
+            if (op->user_canceled && !op->first_err)
+                op->first_err = -ECANCELED;
+        }
+        else if (is_timer)
+        {
+            // -ETIME is a timer's normal expiry; nothing else to record.
+        }
+        else if (res < 0)
+        {
+            if (!op->first_err)
+                op->first_err = res;
+        }
+        else
+            op->total += res;
+
+        if (--op->outstanding > 0)
+            return nullptr;
+
+        struct aiocb *cb = op->cb;
+        long long result = op->first_err ? op->first_err : op->total;
+        ring_ctx.paced_by_cb.erase(cb);
+        ring_ctx.paced_ops.erase(op);
+        ring_ctx.pending.erase(cb);
+        ring_ctx.completions[cb] = {true, result};
+        return cb;
     }
 #endif
 
-    // Records one io_uring completion: pace it (BW_LIMIT builds only), refresh
-    // Bw_limit's next-round bandwidth target, then make it observable via
-    // ring_ctx.completions.
-    inline void record_completion(struct io_uring_cqe *cqe)
+    // Records one io_uring completion, refreshes Bw_limit's next-round
+    // bandwidth target, and makes the request observable via
+    // ring_ctx.completions. Returns the aiocb that finished, or nullptr when
+    // the CQE was an intermediate step of a paced chain.
+    inline const struct aiocb *record_completion(struct io_uring_cqe *cqe)
     {
-        auto *aiocbp = reinterpret_cast<struct aiocb *>(io_uring_cqe_get_data(cqe));
+        void *data = io_uring_cqe_get_data(cqe);
         int res = cqe->res;
         io_uring_cqe_seen(&ring_ctx.ring, cqe);
 
-        ring_ctx.pending.erase(aiocbp);
-
+        struct aiocb *aiocbp = nullptr;
 #ifdef BW_LIMIT
-        pace_on_completion(aiocbp, res);
+        auto raw = reinterpret_cast<uintptr_t>(data);
+        auto pit = ring_ctx.paced_ops.find(reinterpret_cast<const PacedOp *>(raw & ~uintptr_t{1}));
+        if (pit != ring_ctx.paced_ops.end())
+        {
+            aiocbp = record_paced(pit->second.get(), raw & 1, res);
+            if (!aiocbp)
+                return nullptr;
+        }
+        else
 #endif
-
-        ring_ctx.completions[aiocbp] = {true, res};
+        {
+            aiocbp = reinterpret_cast<struct aiocb *>(data);
+            ring_ctx.pending.erase(aiocbp);
+            ring_ctx.completions[aiocbp] = {true, res};
+        }
 
 #if BW_LIMIT_GRANULARITY == 1
         get_libc_iotrace().apply_bw_limit();
 #elif defined CUSTOM_MPI
         get_libc_iotrace().set_custom_throughput();
 #endif
+        return aiocbp;
     }
 
     // Records every ready completion (if any) without blocking.
@@ -215,31 +319,161 @@ namespace tmio_posix_aio
             record_completion(cqe);
     }
 
-    // Submits one aiocb as a single io_uring read or write SQE. Mirrors
-    // aio_write/aio_read's return contract: 0 on successful enqueue, -1/errno
-    // on failure.
+    inline void prep_rw(struct io_uring_sqe *sqe, const struct aiocb *aiocbp, bool is_write, size_t skip, size_t len)
+    {
+        char *buf = static_cast<char *>(const_cast<void *>(aiocbp->aio_buf)) + skip;
+        auto off = static_cast<__u64>(aiocbp->aio_offset) + skip;
+        if (is_write)
+            io_uring_prep_write(sqe, aiocbp->aio_fildes, buf, static_cast<unsigned>(len), off);
+        else
+            io_uring_prep_read(sqe, aiocbp->aio_fildes, buf, static_cast<unsigned>(len), off);
+    }
+
+    // Grabs `n` free SQEs, draining/submitting first if the queue is short.
+    inline bool reserve_sqes(unsigned n)
+    {
+        if (io_uring_sq_space_left(&ring_ctx.ring) >= n)
+            return true;
+        drain_ready_completions();
+        return io_uring_sq_space_left(&ring_ctx.ring) >= n;
+    }
+
+#ifdef BW_LIMIT
+    // EMPI_DESIRED_BW_I* is the rank's *aggregate* target (Bw_limit derives
+    // it from the phase's summed bandwidth, B_sum), and the bw-limit MPICH
+    // honours it by draining one queue on one thread. Pacing each request on
+    // its own would let N concurrent requests run at N x the target, so paced
+    // requests of one direction are serialized on a process-wide timeline
+    // instead: a request starts at max(now, end of the previous one) and
+    // reserves nbytes / bw seconds of it. Shared across threads, since the
+    // io_uring rings themselves are thread_local.
+    // Lock-free: one atomic compare-exchange per request, no mutex.
+    inline std::atomic<long long> busy_until_ns[2] = {0, 0}; // [0] read, [1] write
+
+    inline long long next_slot(bool is_write, long long now_ns, long long duration_ns)
+    {
+        auto &end = busy_until_ns[is_write ? 1 : 0];
+        long long cur = end.load(std::memory_order_relaxed);
+        long long start;
+        do
+            start = cur > now_ns ? cur : now_ns;
+        while (!end.compare_exchange_weak(cur, start + duration_ns, std::memory_order_relaxed));
+        return start;
+    }
+
+    // On cancel, hand back the unused rest of this request's slot if no later
+    // request has queued behind it (otherwise those are already scheduled).
+    inline void release_slot(bool is_write, long long slot_end_ns, long long now_ns)
+    {
+        long long expected = slot_end_ns;
+        busy_until_ns[is_write ? 1 : 0].compare_exchange_strong(expected, now_ns, std::memory_order_relaxed);
+    }
+#endif
+
+#ifdef BW_LIMIT
+    // Submits aiocbp as a paced chain (see PacedOp). Returns 0, or -1/errno.
+    inline int submit_paced(struct aiocb *aiocbp, bool is_write, long double bw)
+    {
+        const long long nbytes = static_cast<long long>(aiocbp->aio_nbytes);
+        long long chunk = EMPI_IOBLOCK > 0 ? static_cast<long long>(EMPI_IOBLOCK) : kDefaultChunkBytes;
+        if ((nbytes + chunk - 1) / chunk > kMaxChunks)
+            chunk = (nbytes + kMaxChunks - 1) / kMaxChunks;
+        const unsigned nchunks = static_cast<unsigned>(nbytes > 0 ? (nbytes + chunk - 1) / chunk : 1);
+
+        // +1 SQE for the leading timer when this request has to queue
+        // behind earlier ones (see next_slot()).
+        if (!reserve_sqes(2 * nchunks + 1))
+        {
+            errno = EAGAIN;
+            return -1;
+        }
+
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const long long now_ns = static_cast<long long>(now.tv_sec) * 1'000'000'000LL + now.tv_nsec;
+        const long long dur_ns = static_cast<long long>(static_cast<long double>(nbytes) / bw * 1e9L);
+        const long long start_ns = next_slot(is_write, now_ns, dur_ns);
+        const bool delayed_start = start_ns > now_ns;
+        const long double t0 = static_cast<long double>(start_ns) * 1e-9L;
+
+        auto owned = std::make_unique<PacedOp>();
+        PacedOp *op = owned.get();
+        op->cb = aiocbp;
+        op->is_write = is_write;
+        op->slot_end_ns = start_ns + dur_ns;
+        op->outstanding = 2 * nchunks + (delayed_start ? 1 : 0);
+        // Exact capacity: SQEs hold pointers into this vector, so it must
+        // never reallocate.
+        op->deadlines.reserve(nchunks + 1);
+        void *timer_tag = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(op) | 1);
+
+        if (delayed_start)
+        {
+            op->deadlines.push_back(to_kts(t0));
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_ctx.ring);
+            io_uring_prep_timeout(sqe, &op->deadlines.back(), 0, IORING_TIMEOUT_ABS | IORING_TIMEOUT_ETIME_SUCCESS);
+            io_uring_sqe_set_data(sqe, timer_tag);
+            sqe->flags |= IOSQE_IO_LINK;
+        }
+
+        long long done = 0;
+        for (unsigned i = 0; i < nchunks; ++i)
+        {
+            long long len = std::min(chunk, nbytes - done);
+
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_ctx.ring);
+            prep_rw(sqe, aiocbp, is_write, static_cast<size_t>(done), static_cast<size_t>(len));
+            io_uring_sqe_set_data(sqe, op);
+            sqe->flags |= IOSQE_IO_LINK;
+            done += len;
+
+            op->deadlines.push_back(to_kts(t0 + static_cast<long double>(done) / bw));
+            sqe = io_uring_get_sqe(&ring_ctx.ring);
+            io_uring_prep_timeout(sqe, &op->deadlines.back(), 0, IORING_TIMEOUT_ABS | IORING_TIMEOUT_ETIME_SUCCESS);
+            io_uring_sqe_set_data(sqe, timer_tag);
+            if (i + 1 < nchunks)
+                sqe->flags |= IOSQE_IO_LINK;
+        }
+
+        ring_ctx.completions.erase(aiocbp); // Fresh request; drop any stale prior completion.
+        ring_ctx.paced_by_cb[aiocbp] = op;
+        ring_ctx.paced_ops.emplace(op, std::move(owned));
+        ring_ctx.pending.insert(aiocbp);
+
+        int rc = io_uring_submit(&ring_ctx.ring);
+        if (rc < 0)
+        {
+            ring_ctx.pending.erase(aiocbp);
+            ring_ctx.paced_by_cb.erase(aiocbp);
+            ring_ctx.paced_ops.erase(op);
+            errno = -rc;
+            return -1;
+        }
+        return 0;
+    }
+#endif
+
+    // Submits one aiocb: as a paced chain when a bandwidth limit applies
+    // (BW_LIMIT builds), otherwise as a single io_uring read or write SQE.
+    // Mirrors aio_write/aio_read's return contract: 0 on successful enqueue,
+    // -1/errno on failure.
     inline int submit_one(struct aiocb *aiocbp, bool is_write)
     {
         ensure_ring_initialized();
 
-        struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_ctx.ring);
-        if (!sqe)
+#ifdef BW_LIMIT
+        long double bw = target_bw(is_write);
+        if (bw > 0.0L)
+            return submit_paced(aiocbp, is_write, bw);
+#endif
+
+        if (!reserve_sqes(1))
         {
-            drain_ready_completions();
-            sqe = io_uring_get_sqe(&ring_ctx.ring);
-            if (!sqe)
-            {
-                errno = EAGAIN;
-                return -1;
-            }
+            errno = EAGAIN;
+            return -1;
         }
-
-        void *buf = const_cast<void *>(aiocbp->aio_buf);
-        if (is_write)
-            io_uring_prep_write(sqe, aiocbp->aio_fildes, buf, static_cast<unsigned>(aiocbp->aio_nbytes), static_cast<__u64>(aiocbp->aio_offset));
-        else
-            io_uring_prep_read(sqe, aiocbp->aio_fildes, buf, static_cast<unsigned>(aiocbp->aio_nbytes), static_cast<__u64>(aiocbp->aio_offset));
-
+        struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_ctx.ring);
+        prep_rw(sqe, aiocbp, is_write, 0, aiocbp->aio_nbytes);
         io_uring_sqe_set_data(sqe, aiocbp);
         ring_ctx.completions.erase(aiocbp); // Fresh request; drop any stale prior completion.
 
@@ -250,9 +484,6 @@ namespace tmio_posix_aio
             return -1;
         }
         ring_ctx.pending.insert(aiocbp);
-#ifdef BW_LIMIT
-        ring_ctx.submit_meta[aiocbp] = {MPI_Wtime(), is_write};
-#endif
         return 0;
     }
 
@@ -307,12 +538,10 @@ namespace tmio_posix_aio
         }
     }
 
-    // aio_suspend: blocks until at least one of `list`'s entries has completed.
-    // ponytail: a fresh io_uring_wait_cqe_timeout is re-armed on each spurious
-    // (irrelevant-completion) wakeup, so the *total* wait can overrun the
-    // caller's timeout when other unrelated requests complete first on this
-    // thread's ring. Upgrade if callers start passing multi-item lists with a
-    // tight timeout on a busy ring; today's callers wait on 1-2 items.
+    // aio_suspend: blocks until at least one of `list`'s entries has completed,
+    // or until the caller's (relative) timeout has elapsed in total. Paced
+    // chains produce many intermediate CQEs, so each wakeup re-arms the wait
+    // with only the time remaining until one fixed deadline.
     inline int suspend(const struct aiocb *const list[], int nitems, const struct timespec *timeout)
     {
         ensure_ring_initialized();
@@ -332,18 +561,30 @@ namespace tmio_posix_aio
                 return 0;
         }
 
-        struct __kernel_timespec kts;
-        if (timeout)
+        auto mono_ns = []()
         {
-            kts.tv_sec = timeout->tv_sec;
-            kts.tv_nsec = timeout->tv_nsec;
-        }
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return static_cast<long long>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
+        };
+        const long long deadline_ns = timeout ? mono_ns() + static_cast<long long>(timeout->tv_sec) * 1'000'000'000LL + timeout->tv_nsec : 0;
 
         for (;;)
         {
             struct io_uring_cqe *cqe = nullptr;
-            int rc = timeout ? io_uring_wait_cqe_timeout(&ring_ctx.ring, &cqe, &kts)
-                              : io_uring_wait_cqe(&ring_ctx.ring, &cqe);
+            int rc;
+            if (timeout)
+            {
+                long long left = deadline_ns - mono_ns();
+                if (left < 0)
+                    left = 0;
+                struct __kernel_timespec kts;
+                kts.tv_sec = left / 1'000'000'000LL;
+                kts.tv_nsec = left % 1'000'000'000LL;
+                rc = io_uring_wait_cqe_timeout(&ring_ctx.ring, &cqe, &kts);
+            }
+            else
+                rc = io_uring_wait_cqe(&ring_ctx.ring, &cqe);
 
             if (rc == -ETIME)
             {
@@ -356,10 +597,8 @@ namespace tmio_posix_aio
                 return -1;
             }
 
-            auto *cbp = reinterpret_cast<const struct aiocb *>(io_uring_cqe_get_data(cqe));
-            record_completion(cqe);
-
-            if (is_target(cbp))
+            const struct aiocb *cbp = record_completion(cqe);
+            if (cbp && is_target(cbp))
                 return 0;
         }
     }
@@ -368,6 +607,92 @@ namespace tmio_posix_aio
     // record_completion() (which assumes any other user_data is an aiocb*)
     // never sees it: cancel_one() intercepts and consumes it directly.
     inline char cancel_op_marker;
+
+    // Submits an IORING_OP_ASYNC_CANCEL for `key` and blocks for its own CQE,
+    // recording any other (unrelated) completions normally along the way.
+    // Returns the cancel CQE's res (0 / count of canceled requests, -ENOENT,
+    // -EALREADY), or INT_MIN with errno set on a submission/wait failure.
+    inline int run_cancel(__u64 key, int flags)
+    {
+        if (!reserve_sqes(1))
+        {
+            errno = EAGAIN;
+            return INT_MIN;
+        }
+        struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_ctx.ring);
+        io_uring_prep_cancel64(sqe, key, flags);
+        io_uring_sqe_set_data(sqe, &cancel_op_marker);
+
+        int rc = io_uring_submit(&ring_ctx.ring);
+        if (rc < 0)
+        {
+            errno = -rc;
+            return INT_MIN;
+        }
+        for (;;)
+        {
+            struct io_uring_cqe *cqe = nullptr;
+            int wrc = io_uring_wait_cqe(&ring_ctx.ring, &cqe);
+            if (wrc < 0)
+            {
+                errno = -wrc;
+                return INT_MIN;
+            }
+            if (io_uring_cqe_get_data(cqe) == &cancel_op_marker)
+            {
+                int res = cqe->res;
+                io_uring_cqe_seen(&ring_ctx.ring, cqe);
+                return res;
+            }
+            record_completion(cqe);
+        }
+    }
+
+#ifdef BW_LIMIT
+    // Cancels a paced chain. Only the chunk or timer currently armed in the
+    // kernel can be found by a cancel (not-yet-started links are not), but
+    // canceling it severs the chain, so the remaining links complete with
+    // -ECANCELED. If the armed step is a chunk already in flight (-EALREADY),
+    // wait for the next CQE and retry: the chain is finite, so this ends.
+    inline int cancel_paced(struct aiocb *aiocbp, PacedOp *op)
+    {
+        op->user_canceled = true;
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            release_slot(op->is_write, op->slot_end_ns, static_cast<long long>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec);
+        }
+        auto key = static_cast<__u64>(reinterpret_cast<uintptr_t>(op));
+        while (ring_ctx.paced_by_cb.count(aiocbp))
+        {
+            int t = run_cancel(key | 1, IORING_ASYNC_CANCEL_ALL);
+            if (t == INT_MIN)
+                return -1;
+            if (!ring_ctx.paced_by_cb.count(aiocbp))
+                break;
+            int w = run_cancel(key, IORING_ASYNC_CANCEL_ALL);
+            if (w == INT_MIN)
+                return -1;
+            if (t > 0 || w > 0)
+            {
+                wait_for(aiocbp);
+                break;
+            }
+            if (!ring_ctx.paced_by_cb.count(aiocbp))
+                break;
+            struct io_uring_cqe *cqe = nullptr;
+            int wrc = io_uring_wait_cqe(&ring_ctx.ring, &cqe);
+            if (wrc < 0)
+            {
+                errno = -wrc;
+                return -1;
+            }
+            record_completion(cqe);
+        }
+        auto it = ring_ctx.completions.find(aiocbp);
+        return (it != ring_ctx.completions.end() && it->second.res == -ECANCELED) ? AIO_CANCELED : AIO_ALLDONE;
+    }
+#endif
 
     // aio_cancel(fd, aiocbp): best-effort cancel of one specific request.
     // Returns AIO_CANCELED, AIO_NOTCANCELED, or AIO_ALLDONE (see <aio.h>).
@@ -381,42 +706,15 @@ namespace tmio_posix_aio
         if (!ring_ctx.pending.count(aiocbp))
             return AIO_ALLDONE; // never submitted on this thread's ring, or already reaped
 
-        struct io_uring_sqe *sqe = io_uring_get_sqe(&ring_ctx.ring);
-        if (!sqe)
-        {
-            errno = EAGAIN;
-            return -1;
-        }
-        io_uring_prep_cancel(sqe, aiocbp, 0);
-        io_uring_sqe_set_data(sqe, &cancel_op_marker);
+#ifdef BW_LIMIT
+        auto pit = ring_ctx.paced_by_cb.find(aiocbp);
+        if (pit != ring_ctx.paced_by_cb.end())
+            return cancel_paced(aiocbp, pit->second);
+#endif
 
-        int rc = io_uring_submit(&ring_ctx.ring);
-        if (rc < 0)
-        {
-            errno = -rc;
+        int cancel_res = run_cancel(static_cast<__u64>(reinterpret_cast<uintptr_t>(aiocbp)), 0);
+        if (cancel_res == INT_MIN)
             return -1;
-        }
-
-        // Block for the cancel op's own completion, recording any other
-        // (unrelated) completions normally along the way.
-        int cancel_res = 0;
-        for (;;)
-        {
-            struct io_uring_cqe *cqe = nullptr;
-            int wrc = io_uring_wait_cqe(&ring_ctx.ring, &cqe);
-            if (wrc < 0)
-            {
-                errno = -wrc;
-                return -1;
-            }
-            if (io_uring_cqe_get_data(cqe) == &cancel_op_marker)
-            {
-                cancel_res = cqe->res;
-                io_uring_cqe_seen(&ring_ctx.ring, cqe);
-                break;
-            }
-            record_completion(cqe);
-        }
 
         // On success the target's own completion (res == -ECANCELED) should
         // now be ready too; drain it so aio_error()/aio_return() see it.
@@ -669,11 +967,16 @@ int TMIO_DECL(aio_write)(struct aiocb *aiocbp)
 
 	get_libc_iotrace().Write_Async_Start(aiocbp);
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::submit_one(aiocbp, true);
-#else
-	MAP_OR_FAIL(aio_write);
-	ret = __real_aio_write(aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::submit_one(aiocbp, true);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_write);
+		ret = __real_aio_write(aiocbp);
+	}
 	return (ret);
 }
 
@@ -684,11 +987,16 @@ int TMIO_DECL(aio_write64)(struct aiocb64 *aiocbp)
 
 	get_libc_iotrace().Write_Async_Start(aiocbp);
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::submit_one(reinterpret_cast<struct aiocb *>(aiocbp), true);
-#else
-	MAP_OR_FAIL(aio_write64);
-	ret = __real_aio_write64(aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::submit_one(reinterpret_cast<struct aiocb *>(aiocbp), true);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_write64);
+		ret = __real_aio_write64(aiocbp);
+	}
 	return (ret);
 }
 
@@ -700,11 +1008,16 @@ int TMIO_DECL(aio_read)(struct aiocb *aiocbp)
 
 	get_libc_iotrace().Read_Async_Start(aiocbp);
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::submit_one(aiocbp, false);
-#else
-	MAP_OR_FAIL(aio_read);
-	ret = __real_aio_read(aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::submit_one(aiocbp, false);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_read);
+		ret = __real_aio_read(aiocbp);
+	}
 	return (ret);
 }
 
@@ -715,11 +1028,16 @@ int TMIO_DECL(aio_read64)(struct aiocb64 *aiocbp)
 
 	get_libc_iotrace().Read_Async_Start(aiocbp);
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::submit_one(reinterpret_cast<struct aiocb *>(aiocbp), false);
-#else
-	MAP_OR_FAIL(aio_read64);
-	ret = __real_aio_read64(aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::submit_one(reinterpret_cast<struct aiocb *>(aiocbp), false);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_read64);
+		ret = __real_aio_read64(aiocbp);
+	}
 	return (ret);
 }
 
@@ -739,11 +1057,16 @@ int TMIO_DECL(aio_error)(const struct aiocb *aiocbp)
 	int ret;
 
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::error_of(aiocbp);
-#else
-	MAP_OR_FAIL(aio_error);
-	ret = __real_aio_error(aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::error_of(aiocbp);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_error);
+		ret = __real_aio_error(aiocbp);
+	}
 
     switch (ret)
     {
@@ -784,11 +1107,16 @@ int TMIO_DECL(aio_cancel)(int fd, struct aiocb *aiocbp)
 	int ret;
 
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = aiocbp ? tmio_posix_aio::cancel_one(aiocbp) : tmio_posix_aio::cancel_all(fd);
-#else
-	MAP_OR_FAIL(aio_cancel);
-	ret = __real_aio_cancel(fd, aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = aiocbp ? tmio_posix_aio::cancel_one(aiocbp) : tmio_posix_aio::cancel_all(fd);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_cancel);
+		ret = __real_aio_cancel(fd, aiocbp);
+	}
 	return (ret);
 }
 
@@ -796,11 +1124,16 @@ int TMIO_DECL(aio_cancel64)(int fd, struct aiocb64 *aiocbp)
 {
 	Function_Debug(__PRETTY_FUNCTION__);
 #if BW_LIMIT_POSIX_AIO == 1
-	return aio_cancel(fd, reinterpret_cast<struct aiocb *>(aiocbp));
-#else
-	MAP_OR_FAIL(aio_cancel64);
-	return __real_aio_cancel64(fd, aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		return aio_cancel(fd, reinterpret_cast<struct aiocb *>(aiocbp));
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_cancel64);
+		return __real_aio_cancel64(fd, aiocbp);
+	}
 }
 
 /**
@@ -827,11 +1160,16 @@ int TMIO_DECL(aio_suspend)(const struct aiocb *const aiocb_list[], int nitems, c
 		}
 	}
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::suspend(aiocb_list, nitems, timeout);
-#else
-	MAP_OR_FAIL(aio_suspend);
-	ret = __real_aio_suspend(aiocb_list, nitems, timeout);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::suspend(aiocb_list, nitems, timeout);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_suspend);
+		ret = __real_aio_suspend(aiocb_list, nitems, timeout);
+	}
 	return (ret);
 }
 
@@ -861,11 +1199,16 @@ ssize_t TMIO_DECL(aio_return)(struct aiocb *aiocbp)
 	ssize_t ret;
 
 #if BW_LIMIT_POSIX_AIO == 1
-	ret = tmio_posix_aio::return_of(aiocbp);
-#else
-	MAP_OR_FAIL(aio_return);
-	ret = __real_aio_return(aiocbp);
+	if (tmio_posix_aio::available())
+	{
+		ret = tmio_posix_aio::return_of(aiocbp);
+	}
+	else
 #endif
+	{
+		MAP_OR_FAIL(aio_return);
+		ret = __real_aio_return(aiocbp);
+	}
 
 	if (ret != -1) // If success, trace
 	{
@@ -938,12 +1281,17 @@ int TMIO_DECL(lio_listio)(int mode, struct aiocb *const aiocb_list[], int nitems
 #endif
 
 #if BW_LIMIT_POSIX_AIO == 1
-		ret = tmio_posix_aio::submit_batch(aiocb_list, nitems);
-		if (ret == 0)
-			ret = tmio_posix_aio::wait_batch(aiocb_list, nitems);
-#else
-		ret = __real_lio_listio(mode, aiocb_list, nitems, sevp);
+		if (tmio_posix_aio::available())
+		{
+			ret = tmio_posix_aio::submit_batch(aiocb_list, nitems);
+			if (ret == 0)
+				ret = tmio_posix_aio::wait_batch(aiocb_list, nitems);
+		}
+		else
 #endif
+		{
+			ret = __real_lio_listio(mode, aiocb_list, nitems, sevp);
+		}
 
 		if (ret != 0)
 			std::cerr << "TMIO > lio_listio(LIO_WAIT) failed or interrupted: " << strerror(errno) << " (errno=" << errno << "). TMIO tracing result might be inaccurate. Better to call the lio_list again" << std::endl;
@@ -981,10 +1329,15 @@ int TMIO_DECL(lio_listio)(int mode, struct aiocb *const aiocb_list[], int nitems
 		}
 
 #if BW_LIMIT_POSIX_AIO == 1
-		ret = tmio_posix_aio::submit_batch(aiocb_list, nitems);
-#else
-		ret = __real_lio_listio(mode, aiocb_list, nitems, sevp);
+		if (tmio_posix_aio::available())
+		{
+			ret = tmio_posix_aio::submit_batch(aiocb_list, nitems);
+		}
+		else
 #endif
+		{
+			ret = __real_lio_listio(mode, aiocb_list, nitems, sevp);
+		}
 
 		// We cannot use aio_err to check each request.
 		// If we use it to check a non-initialized aiocb, it would return the same result as success call.

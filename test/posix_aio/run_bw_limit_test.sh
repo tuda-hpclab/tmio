@@ -20,8 +20,10 @@ fi
 echo "Building libtmio.so with BW_LIMIT + io_uring-backed POSIX AIO (make bw_limit_iouring_library)..."
 (cd "$BUILD" && make bw_limit_iouring_library) >/dev/null
 
-echo "Compiling test_bw_limit and test_mixed_mpi_posix..."
+echo "Compiling test_bw_limit, test_bw_limit_peak, test_bw_limit_edge and test_mixed_mpi_posix..."
 "$MPICXX" -std=c++17 -o "$DIR/test_bw_limit" "$DIR/test_bw_limit.cxx"
+"$MPICXX" -std=c++17 -o "$DIR/test_bw_limit_peak" "$DIR/test_bw_limit_peak.cxx"
+"$MPICXX" -std=c++17 -o "$DIR/test_bw_limit_edge" "$DIR/test_bw_limit_edge.cxx"
 "$MPICXX" -std=c++17 -o "$DIR/test_mixed_mpi_posix" "$DIR/test_mixed_mpi_posix.cxx"
 
 # -launcher fork: this MPICH's mpirun defaults to an ssh-based launcher even
@@ -37,6 +39,12 @@ echo "Compiling test_bw_limit and test_mixed_mpi_posix..."
 # hwloc to skip that component.
 echo "Running test_bw_limit..."
 HWLOC_COMPONENTS=-gl LD_PRELOAD="$BUILD/libtmio.so" "$MPIRUN" -launcher fork -n 1 "$DIR/test_bw_limit"
+
+echo "Running test_bw_limit_peak (instantaneous rate is flattened, not just the duration)..."
+HWLOC_COMPONENTS=-gl LD_PRELOAD="$BUILD/libtmio.so" "$MPIRUN" -launcher fork -n 1 "$DIR/test_bw_limit_peak"
+
+echo "Running test_bw_limit_edge (cancel, short read, lio_listio, large request)..."
+HWLOC_COMPONENTS=-gl LD_PRELOAD="$BUILD/libtmio.so" "$MPIRUN" -launcher fork -n 1 "$DIR/test_bw_limit_edge"
 
 echo "Running test_mixed_mpi_posix (MPI-IO + POSIX AIO in the same process)..."
 HWLOC_COMPONENTS=-gl LD_PRELOAD="$BUILD/libtmio.so" "$MPIRUN" -launcher fork -n 1 "$DIR/test_mixed_mpi_posix"

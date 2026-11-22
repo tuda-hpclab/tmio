@@ -223,8 +223,17 @@ static void test_cancel_in_flight()
     }
     else
     {
+        // Non-blocking: write_fd is still open, so a blocking read would wait
+        // forever once the pipe is empty. Drain until the pending write has
+        // landed (glibc's AIO cannot cancel an in-flight write, so this branch
+        // is the normal path there).
+        fcntl(read_fd, F_SETFL, fcntl(read_fd, F_GETFL) | O_NONBLOCK);
         char drain[8192];
-        while (read(read_fd, drain, sizeof(drain)) > 0) {}
+        while (aio_error(&cb) == EINPROGRESS)
+        {
+            while (read(read_fd, drain, sizeof(drain)) > 0) {}
+            usleep(1000);
+        }
         const struct aiocb *list[1] = {&cb};
         aio_suspend(list, 1, nullptr);
     }

@@ -57,6 +57,10 @@ make run_limit CXX_DEBUG+="-DBW_LIMIT_STRATEGY=2 -DBW_LIMIT_GRANULARITY=1"
 make bw_limit_iouring_library   # links against the custom MPICH above; MPICXX defaults to dep/bw_limit_mpich/mpich-bin/bin/mpicxx
 HWLOC_COMPONENTS=-gl LD_PRELOAD=./libtmio.so /path/to/mpi-bin/bin/mpirun -launcher fork -n 1 ./your_app
 ```
+Pacing happens at submission time, like the MPICH ROMIO patch: each request is split into sub-requests of `EMPI_IOBLOCK` bytes (200 kB by default; requests needing more than 256 sub-requests get proportionally larger ones), and sub-request *i* may not start before `t0 + bytes_before_i / (EMPI_DESIRED_BW_I* × EMPI_SCALE_BW_I*)`. The schedule is submitted as one linked io_uring chain of chunk writes/reads and absolute-deadline timeouts, so the kernel enforces it without a helper thread, and a slow chunk shortens the following wait. This flattens the *instantaneous* rate seen by the storage, not only the request's average (verified by `test/posix_aio/test_bw_limit_peak.cxx`). It requires Linux ≥ 5.16 (`IORING_TIMEOUT_ETIME_SUCCESS`), and io_uring must not be disabled by the site (`/proc/sys/kernel/io_uring_disabled`).
+
+Run the tests with `test/posix_aio/run_bw_limit_test.sh`.
+
 `-launcher fork` avoids needing a local `sshd` (this MPICH's `mpirun` defaults to ssh even for a local job). `HWLOC_COMPONENTS=-gl` avoids `MPI_Init` hanging in `hwloc`'s GL/X11 GPU-topology probe on a machine with a live X/Wayland session.
 
 `BW_LIMIT_LAYER` (`include/ioflags.h`) picks which layer paces MPI-IO-driven POSIX traffic (MPI's ROMIO patch vs. this POSIX layer) so the two don't double-pace; POSIX AIO with no MPI-IO in its call chain always paces here regardless of the setting. `lio_listio`'s `sevp` (SIGEV_* completion notification) is not supported under this backend and is silently ignored — glibc's own async completion signals need its native AIO thread pool, which this path deliberately bypasses.
