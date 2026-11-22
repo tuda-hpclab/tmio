@@ -25,10 +25,15 @@ public:
 	void track_file_opened(const char* path, const FDType fd)
 	{
 		std::lock_guard lock(tracker_lock);
-		// Get full unique path
-		auto full_path = std::filesystem::absolute(
-			std::filesystem::weakly_canonical(std::filesystem::path(path))).string();
-		
+		// Get full unique path. Use the non-throwing overloads: paths can vanish
+		// between open and here (e.g. /proc/<pid>/fd/N), which must not abort
+		// the traced application; fall back to the path as given.
+		std::error_code ec;
+		auto canon = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
+		if (ec) canon = std::filesystem::path(path);
+		auto abs = std::filesystem::absolute(canon, ec);
+		std::string full_path = ec ? canon.string() : abs.string();
+
 		file_register.insert(std::make_pair(fd, get_path_id(full_path)));
 	};
 
