@@ -256,6 +256,11 @@ constexpr VerbosityLevel BW_LIMIT_VERBOSITY = static_cast<VerbosityLevel>(BW_LIM
 #define BW_LIMIT_LAYER 0 // 0: MPI paces MPI-IO traffic (default) -- 1: POSIX paces it
 #endif
 
+// Size (bytes) of the sub-requests a limited async request is split into
+#ifndef BW_LIMIT_IOBLOCK
+#define BW_LIMIT_IOBLOCK 200000
+#endif
+
 // Tolerance value to scale the desired values
 #ifndef TOL
 #define TOL 1.1

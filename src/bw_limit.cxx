@@ -175,7 +175,7 @@ void Bw_limit::Init(int rank, int processes, IOdata *p_aw, IOdata *p_ar, IOdata 
 #endif
 
 #ifdef BW_LIMIT
-	EMPI_IOBLOCK = 200000;
+	EMPI_IOBLOCK = BW_LIMIT_IOBLOCK;
 
 	EMPI_DESIRED_BW_READ = 0;  // BW_LIMIT_SYNC_READ;
 	EMPI_DESIRED_BW_WRITE = 0; // BW_LIMIT_SYNC_WRITE;

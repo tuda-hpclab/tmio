@@ -635,9 +635,15 @@ void IOtraceBase<Tag>::Open(const char *path, const FDType fd)
     open = 1;
 
 #if BW_LIMIT_GRANULARITY > 2
-    Overhead_Start(MPI_Wtime() - t_0);
-    file_tracker.track_file_opened(path, fd);
-    Overhead_End();
+    // libc opens also happen outside MPI (e.g. hwloc inside MPI_Init, the
+    // launcher): MPI_Wtime is only legal between MPI_Init and MPI_Finalize.
+    if (int init = 0, fin = 0; MPI_Initialized(&init) == MPI_SUCCESS && init &&
+                               MPI_Finalized(&fin) == MPI_SUCCESS && !fin)
+    {
+        Overhead_Start(MPI_Wtime() - t_0);
+        file_tracker.track_file_opened(path, fd);
+        Overhead_End();
+    }
 #endif
 
 #if SYNC_MODE == 1
@@ -662,9 +668,13 @@ void IOtraceBase<Tag>::Close(const FDType fd)
         open = 0;
 
 #if BW_LIMIT_GRANULARITY > 2
-        Overhead_Start(MPI_Wtime() - t_0);
-        file_tracker.track_file_closed(fd);
-        Overhead_End();
+        if (int init = 0, fin = 0; MPI_Initialized(&init) == MPI_SUCCESS && init &&
+                                   MPI_Finalized(&fin) == MPI_SUCCESS && !fin)
+        {
+            Overhead_Start(MPI_Wtime() - t_0);
+            file_tracker.track_file_closed(fd);
+            Overhead_End();
+        }
 #endif
 
 #if SYNC_MODE == 1
