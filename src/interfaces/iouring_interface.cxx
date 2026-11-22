@@ -8,6 +8,19 @@
 #include <time.h>
 #include <liburing.h>
 
+// liburing (>= 2.8 or so) declares its API noexcept in C++. When TMIO
+// overrides those symbols by name (LD_PRELOAD mode) its definitions must carry
+// the same exception specification, or GCC < 15 rejects them as conflicting
+// declarations. The __wrap_ names (static mode) have no prior declaration.
+#ifndef LIBURING_NOEXCEPT
+#define LIBURING_NOEXCEPT
+#endif
+#ifdef TMIO_STATIC_WRAP
+#define TMIO_URING_NOEXCEPT
+#else
+#define TMIO_URING_NOEXCEPT LIBURING_NOEXCEPT
+#endif
+
 IOtraceIOuring &get_iouring_iotrace()
 {
     // This is thread_local, ensuring each thread gets its own instance of the tracer.
@@ -36,7 +49,7 @@ TMIO_FORWARD_DECL(io_uring_peek_batch_cqe, unsigned, (struct io_uring *ring, str
 // --- Interception Implementations ---
 
 // Initialization and Exit
-int TMIO_DECL(io_uring_queue_init)(unsigned entries, struct io_uring *ring, unsigned flags)
+int TMIO_DECL(io_uring_queue_init)(unsigned entries, struct io_uring *ring, unsigned flags) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_queue_init);
@@ -49,7 +62,7 @@ int TMIO_DECL(io_uring_queue_init)(unsigned entries, struct io_uring *ring, unsi
     return (ret);
 }
 
-int TMIO_DECL(io_uring_queue_init_params)(unsigned entries, struct io_uring *ring, struct io_uring_params *p)
+int TMIO_DECL(io_uring_queue_init_params)(unsigned entries, struct io_uring *ring, struct io_uring_params *p) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_queue_init_params);
@@ -62,7 +75,7 @@ int TMIO_DECL(io_uring_queue_init_params)(unsigned entries, struct io_uring *rin
     return (ret);
 }
 
-void TMIO_DECL(io_uring_queue_exit)(struct io_uring *ring)
+void TMIO_DECL(io_uring_queue_exit)(struct io_uring *ring) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_queue_exit);
@@ -73,7 +86,7 @@ void TMIO_DECL(io_uring_queue_exit)(struct io_uring *ring)
 
 
 // Submission
-int TMIO_DECL(io_uring_submit)(struct io_uring *ring)
+int TMIO_DECL(io_uring_submit)(struct io_uring *ring) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_submit);
@@ -83,7 +96,7 @@ int TMIO_DECL(io_uring_submit)(struct io_uring *ring)
     return (ret);
 }
 
-int TMIO_DECL(io_uring_submit_and_wait)(struct io_uring *ring, unsigned wait_nr)
+int TMIO_DECL(io_uring_submit_and_wait)(struct io_uring *ring, unsigned wait_nr) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_submit_and_wait);
@@ -95,7 +108,7 @@ int TMIO_DECL(io_uring_submit_and_wait)(struct io_uring *ring, unsigned wait_nr)
     return (ret);
 }
 
-int TMIO_DECL(io_uring_submit_and_wait_timeout)(struct io_uring *ring, struct io_uring_cqe **cqe_ptr, unsigned wait_nr, struct __kernel_timespec *ts, sigset_t *sigmask)
+int TMIO_DECL(io_uring_submit_and_wait_timeout)(struct io_uring *ring, struct io_uring_cqe **cqe_ptr, unsigned wait_nr, struct __kernel_timespec *ts, sigset_t *sigmask) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_submit_and_wait_timeout);
@@ -109,7 +122,7 @@ int TMIO_DECL(io_uring_submit_and_wait_timeout)(struct io_uring *ring, struct io
 
 
 // Completion
-int TMIO_DECL(io_uring_wait_cqes)(struct io_uring *ring, struct io_uring_cqe **cqe_ptr, unsigned wait_nr, struct __kernel_timespec *ts, sigset_t *sigmask)
+int TMIO_DECL(io_uring_wait_cqes)(struct io_uring *ring, struct io_uring_cqe **cqe_ptr, unsigned wait_nr, struct __kernel_timespec *ts, sigset_t *sigmask) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_wait_cqes);
@@ -120,7 +133,7 @@ int TMIO_DECL(io_uring_wait_cqes)(struct io_uring *ring, struct io_uring_cqe **c
     return (ret);
 }
 
-int TMIO_DECL(io_uring_wait_cqe_timeout)(struct io_uring *ring, struct io_uring_cqe **cqe_ptr, struct __kernel_timespec *ts)
+int TMIO_DECL(io_uring_wait_cqe_timeout)(struct io_uring *ring, struct io_uring_cqe **cqe_ptr, struct __kernel_timespec *ts) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_wait_cqe_timeout);
@@ -159,7 +172,7 @@ int TMIO_DECL(__io_uring_get_cqe)(struct io_uring *ring, struct io_uring_cqe **c
     return ret;
 }
 
-unsigned TMIO_DECL(io_uring_peek_batch_cqe)(struct io_uring *ring, struct io_uring_cqe **cqes, unsigned count)
+unsigned TMIO_DECL(io_uring_peek_batch_cqe)(struct io_uring *ring, struct io_uring_cqe **cqes, unsigned count) TMIO_URING_NOEXCEPT
 {
     Function_Debug(__PRETTY_FUNCTION__);
     MAP_OR_FAIL(io_uring_peek_batch_cqe);

@@ -71,6 +71,14 @@ namespace tmio
         MPIIOCallGuard(const MPIIOCallGuard &) = delete;
         MPIIOCallGuard &operator=(const MPIIOCallGuard &) = delete;
     };
+
+    // Set once MPI_Finalize starts TMIO's summaries. The POSIX tracer then stops
+    // recording: everything after this point is TMIO's own output (summary text,
+    // JSON files), not the application's I/O, and recording it would let a
+    // rank's trace grow between the count gather and the data gather of the
+    // POSIX summary, so MPI_Gatherv's send and receive counts disagree.
+    // Process-wide (the POSIX tracer instances are thread_local).
+    inline std::atomic<bool> libc_trace_frozen{false};
 }
 
 //! debug

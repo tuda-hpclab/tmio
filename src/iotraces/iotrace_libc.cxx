@@ -7,22 +7,30 @@
 #if IO_BEFORE_MAIN == 0
 /**
  * @def BEFORE_MAIN_GUARD_FUNCTION
- * @brief If IO_BEFORE_MAIN is defined, this macro checks the atomic
- *        `tracing_enabled_` flag and returns from the function if it's false.
- *        Otherwise, it expands to nothing, incurring zero runtime cost.
+ * @brief Returns from the tracing function when tracing is not active: before
+ *        main() (unless IO_BEFORE_MAIN is set) and once TMIO's finalize-time
+ *        summaries have started (tmio::libc_trace_frozen).
  *
  *        Also use do while to prevent dangling else issues.
  */
-#define BEFORE_MAIN_GUARD_FUNCTION()                           \
-    do                                                         \
-    {                                                          \
-        if (!tracing_enabled_.load(std::memory_order_relaxed)) \
-        {                                                      \
-            return;                                            \
-        }                                                      \
+#define BEFORE_MAIN_GUARD_FUNCTION()                                       \
+    do                                                                     \
+    {                                                                      \
+        if (!tracing_enabled_.load(std::memory_order_relaxed) ||           \
+            tmio::libc_trace_frozen.load(std::memory_order_relaxed))       \
+        {                                                                  \
+            return;                                                        \
+        }                                                                  \
     } while (0)
 #else
-#define BEFORE_MAIN_GUARD_FUNCTION()
+#define BEFORE_MAIN_GUARD_FUNCTION()                                       \
+    do                                                                     \
+    {                                                                      \
+        if (tmio::libc_trace_frozen.load(std::memory_order_relaxed))       \
+        {                                                                  \
+            return;                                                        \
+        }                                                                  \
+    } while (0)
 #endif
 //! ------------------------------ Async write tracing -------------------------------
 //************************************************************************************

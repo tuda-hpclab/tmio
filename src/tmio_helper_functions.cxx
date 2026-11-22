@@ -182,6 +182,8 @@ void iotrace_finalize_helper()
 {
     // Flush the cout buffer to ensure all function traces are printed before finalizing
     std::cout.flush();
+    // From here on, POSIX I/O is TMIO's own (summaries, JSON files).
+    tmio::libc_trace_frozen.store(true, std::memory_order_relaxed);
 
 #if ENABLE_MPI_TRACE == 1
     mpi_iotrace.Set("finalize", true);
