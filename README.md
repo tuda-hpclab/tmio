@@ -62,6 +62,9 @@ See latest updates here: [Latest News](https://github.com/tuda-parallel/TMIO/tre
 ### Prerequisites
 - MPI
 - MsgPack (installed automatically, see [Installation](#installation))
+- Optional, for bandwidth limiting (`BW_LIMIT`, `CUSTOM_MPI`): an MPICH with the I/O bandwidth-limit patch.
+  - MPICH 4.0.3: [jfmunoz00/MPICH-IOBandwidth-Limitation](https://github.com/jfmunoz00/MPICH-IOBandwidth-Limitation)
+  - MPICH 5.0.2 port with fixes for `MPI_THREAD_MULTIPLE` and `MPI_Status`: [A-Tarraf/mpich-bwlimit](https://github.com/A-Tarraf/mpich-bwlimit) (private; ask the authors for access)
 
 <p align="right"><a href="#tmio">⬆</a></p>
 
