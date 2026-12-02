@@ -1,6 +1,8 @@
 #include "bw_limit.h"
+#include "ckpt.h"
 
 #include <algorithm>
+#include <atomic>
 
 
 #if defined CUSTOM_MPI || defined BW_LIMIT
@@ -27,6 +29,18 @@ extern long double EMPI_SCALE_BW_IWRITE;
 extern int EMPI_WORLD_RANK;
 extern int EMPI_WORLD_SIZE;
 #endif
+
+// Set once by an emergency checkpoint (ckpt.cxx): from then on writes run unpaced,
+// so the last checkpoint is not slowed down by the limit right before the deadline.
+static std::atomic<bool> write_limit_lifted{false};
+void tmio_bw_lift_write_limit(void)
+{
+	write_limit_lifted.store(true, std::memory_order_relaxed);
+#ifdef BW_LIMIT
+	EMPI_DESIRED_BW_IWRITE = 0.0;
+	EMPI_DESIRED_BW_WRITE = 0.0;
+#endif
+}
 
 Bw_limit::Bw_limit()
 {
@@ -306,7 +320,7 @@ void Bw_limit::limit_by_file(bool write, [[maybe_unused]] const std::optional<Pa
 	if(transaction == TransactionType::Async_Write) {
 		total_file_limit_write += file_measured_bw;
 		bw_limit_iwrite = Bw_limit::calculate_bw_limit(total_file_limit_write, last_phase_write_bw);
-		EMPI_DESIRED_BW_IWRITE = bw_limit_iwrite;
+		EMPI_DESIRED_BW_IWRITE = write_limit_lifted.load(std::memory_order_relaxed) ? 0.0 : bw_limit_iwrite;
 	} else {
 		total_file_limit_read += file_measured_bw;
 		bw_limit_iread = Bw_limit::calculate_bw_limit(total_file_limit_read, last_phase_read_bw);
@@ -352,7 +366,7 @@ void Bw_limit::limit_checkpoint(long long transaction_size, double duration_sec)
 
 	total_file_limit_write += chkpt_bw_limit;
 	bw_limit_iwrite = Bw_limit::calculate_bw_limit(total_file_limit_write, last_phase_write_bw);
-	EMPI_DESIRED_BW_IWRITE = bw_limit_iwrite;
+	EMPI_DESIRED_BW_IWRITE = write_limit_lifted.load(std::memory_order_relaxed) ? 0.0 : bw_limit_iwrite;
 
 	Bw_limit::Log<VerbosityLevel::BASIC_LOG>("%s > rank %i / %i > %s%s %s> BW overall: %.2f Mb/s %s\n",
 					caller, rank, processes - 1, YELLOW, "checkpoint write", BLUE, bw_limit_iwrite / 1'000'000, BLACK);
@@ -462,7 +476,7 @@ void Bw_limit::limit_async_impl(TransactionType transaction) {
 	Bw_limit::set_phase_info(transaction, "B_avr",desired_bw);
 
 	if(transaction == TransactionType::Async_Write) {
-		EMPI_DESIRED_BW_IWRITE = desired_bw;
+		EMPI_DESIRED_BW_IWRITE = write_limit_lifted.load(std::memory_order_relaxed) ? 0.0 : desired_bw;
 	} else {
 		EMPI_DESIRED_BW_IREAD = desired_bw;
 	}
@@ -543,6 +557,10 @@ double Bw_limit::set_throughput_impl(TransactionType tt)
 			caller, rank, processes - 1, YELLOW, (tt == TransactionType::Async_Write)? "async_write" : "async_read",
 			BLUE, phase_throughput / 1'000'000, BLACK);
 
+#ifdef CKPT_MODEL
+	if (tt == TransactionType::Async_Write)
+		tmio::ckpt::io_counters_reset(empi_data, empi_utime);
+#endif
 	empi_data = 0;
 	empi_utime = 0;
 

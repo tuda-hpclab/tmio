@@ -820,6 +820,186 @@ TMIO_FORWARD_DECL(pwritev2, ssize_t, (int fd, const struct iovec *iov, int iovcn
 TMIO_FORWARD_DECL(pwritev64v2, ssize_t, (int fd, const struct iovec *iov, int iovcnt, off64_t offset, int flags));
 #endif // HAVE_PREADV2
 
+#if defined POSIX_PREFETCH && POSIX_PREFETCH == 1
+#include "posix_prefetch.h"
+#define TMIO_PF_ON 1
+#else
+#define TMIO_PF_ON 0
+#endif
+
+#if BW_LIMIT_POSIX_SYNC == 1
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <cstdlib>
+#include <linux/magic.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <vector>
+// Pacing of blocking writes (see BW_LIMIT_POSIX_SYNC in ioflags.h). Process-wide
+// state is kept in atomics (no lock): writer threads may be created anew for every
+// checkpoint, so per-thread state would forget the previous burst.
+namespace tmio
+{
+namespace sync_pace
+{
+	// TOL and BW_LIMIT_IOBLOCK are only defined in BW_LIMIT builds (ioflags.h)
+#ifdef TOL
+	constexpr double kTol = TOL;
+#else
+	constexpr double kTol = 1.1;
+#endif
+#ifdef BW_LIMIT_IOBLOCK
+	constexpr size_t kBlock = BW_LIMIT_IOBLOCK;
+#else
+	constexpr size_t kBlock = 200000;
+#endif
+	struct Cfg
+	{
+		int mode;		 // 0 off, 1 background threads only, 2 all threads
+		double fixed_bw; // bytes/s, 0: learned
+		double gap;		 // s
+		size_t block;	 // bytes
+		size_t min_write; // smaller writes are never paced (bytes)
+	};
+	inline const Cfg &cfg()
+	{
+		static const Cfg c = []
+		{
+			Cfg r{1, 0.0, 0.25, kBlock, 64 * 1024};
+			if (const char *m = getenv("TMIO_SYNC_PACE"))
+				r.mode = !strcmp(m, "off") ? 0 : !strcmp(m, "all") ? 2 : 1;
+			if (const char *b = getenv("TMIO_SYNC_BW_MBS"))
+				r.fixed_bw = atof(b) * 1e6;
+			if (const char *g = getenv("TMIO_CKPT_GAP_S"))
+				r.gap = atof(g);
+			if (const char *m = getenv("TMIO_SYNC_PACE_MIN_KB"))
+				r.min_write = (size_t)atol(m) * 1024;
+			return r;
+		}();
+		return c;
+	}
+	inline double now()
+	{
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		return ts.tv_sec + ts.tv_nsec * 1e-9;
+	}
+	inline std::atomic<double> burst_start{-1.0}, last_end{-1.0}, target{0.0};
+	inline std::atomic<long long> burst_bytes{0}, n_bursts{0}, paced_bytes{0}, slept_ns{0};
+
+	inline bool on_main_thread()
+	{
+		static thread_local int is_main = -1;
+		if (is_main < 0)
+			is_main = syscall(SYS_gettid) == getpid();
+		return is_main;
+	}
+	// Does pacing apply to this call? Cheap tests first; fstat only for candidates.
+	inline bool applies(int fd, size_t count)
+	{
+		const Cfg &c = cfg();
+		if (c.mode == 0 || count < c.min_write || tmio::in_mpi_io_call)
+			return false;
+		if (c.mode == 1 && on_main_thread())
+			return false;
+		struct stat st;
+		struct statfs fs;
+		// regular files only, and not in memory (tmpfs, e.g. /dev/shm used by data loaders)
+		bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && fstatfs(fd, &fs) == 0 &&
+				  fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC;
+		static const bool dbg = getenv("TMIO_SYNC_PACE_DEBUG") != nullptr;
+		if (ok && dbg)
+		{
+			char link[64], path[512];
+			snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+			ssize_t n = readlink(link, path, sizeof path - 1);
+			path[n > 0 ? n : 0] = 0;
+			fprintf(stderr, "TMIO pace debug > pid=%d tid=%ld fd=%d bytes=%zu %s\n", getpid(), (long)syscall(SYS_gettid), fd, count, path);
+		}
+		return ok;
+	}
+	// Start of a paced call: a gap since the last write ends the previous burst, whose
+	// size and start-to-start period give the bandwidth target for the new one.
+	inline void enter()
+	{
+		double t = now(), le = last_end.load(std::memory_order_relaxed);
+		last_end.store(t, std::memory_order_relaxed);
+		if (le >= 0 && t - le <= cfg().gap)
+			return;
+		double prev = burst_start.exchange(t);
+		long long bytes = burst_bytes.exchange(0);
+		n_bursts.fetch_add(1, std::memory_order_relaxed);
+		if (cfg().fixed_bw > 0)
+			target.store(cfg().fixed_bw);
+		else if (prev >= 0 && bytes >= (1 << 20) && t - prev > cfg().gap) // learn from real bursts only
+			target.store(kTol * bytes / (t - prev));
+	}
+	// Before writing n bytes: wait until the burst's bytes so far are due at the target.
+	inline void throttle(size_t n)
+	{
+		long long before = burst_bytes.fetch_add((long long)n, std::memory_order_relaxed);
+		double bw = target.load(std::memory_order_relaxed);
+		if (bw <= 0)
+			return;
+		paced_bytes.fetch_add((long long)n, std::memory_order_relaxed);
+		double d = burst_start.load(std::memory_order_relaxed) + before / bw - now();
+		if (d > 1e-3)
+		{
+			struct timespec ts;
+			ts.tv_sec = (time_t)d;
+			ts.tv_nsec = (long)((d - ts.tv_sec) * 1e9);
+			while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
+				;
+			slept_ns.fetch_add((long long)(d * 1e9), std::memory_order_relaxed);
+		}
+	}
+	inline void leave() { last_end.store(now(), std::memory_order_relaxed); }
+
+	// Writes count bytes in paced pieces; io(done, n) writes n bytes starting at byte
+	// `done` of the request. Same return contract as one blocking write: bytes written,
+	// stopping at the first short write; an error only if nothing was written.
+	template <class F>
+	inline ssize_t write_paced(size_t count, F io)
+	{
+		enter();
+		size_t done = 0;
+		while (done < count)
+		{
+			size_t n = std::min(cfg().block, count - done);
+			throttle(n);
+			ssize_t r = io(done, n);
+			if (r < 0)
+			{
+				leave();
+				return done ? (ssize_t)done : r;
+			}
+			done += (size_t)r;
+			if ((size_t)r < n)
+				break;
+		}
+		leave();
+		return (ssize_t)done;
+	}
+
+	struct Report
+	{
+		~Report()
+		{
+			long long b = n_bursts.load();
+			const char *r = getenv("PMI_RANK");
+			if (b > 0 && (!r || !strcmp(r, "0")))
+				fprintf(stderr, "TMIO pace > bursts=%lld paced_GB=%.3f slept_s=%.3f last_target_MBs=%.1f\n", b,
+						paced_bytes.load() / 1e9, slept_ns.load() / 1e9, target.load() / 1e6);
+		}
+	};
+	inline Report report;
+} // namespace sync_pace
+} // namespace tmio
+#endif // BW_LIMIT_POSIX_SYNC
+
 // //! ----------------------- Open, Close, and Create ------------------------------
 
 int TMIO_DECL(open)(const char *path, int flags, ...)
@@ -947,6 +1127,9 @@ int TMIO_DECL(close)(int fd)
 
 	MAP_OR_FAIL(close);
 
+#if TMIO_PF_ON
+	tmio::posix_pf::forget(fd);
+#endif
 	ret = __real_close(fd);
 
 	get_libc_iotrace().Close(fd);
@@ -1368,7 +1551,15 @@ ssize_t TMIO_DECL(read)(int fd, void *buf, size_t count)
 	MAP_OR_FAIL(read);
 
 	get_libc_iotrace().Read_Sync_Start(count);
+#if TMIO_PF_ON
+	if (!tmio::posix_pf::try_serve(fd, buf, count, 0, false, ret))
+	{
+		ret = __real_read(fd, buf, count);
+		tmio::posix_pf::after_read(fd, count, 0, false, ret);
+	}
+#else
 	ret = __real_read(fd, buf, count);
+#endif
 	get_libc_iotrace().Read_Sync_End();
 
 	return (ret);
@@ -1382,7 +1573,16 @@ ssize_t TMIO_DECL(write)(int fd, const void *buf, size_t count)
 	MAP_OR_FAIL(write);
 
 	get_libc_iotrace().Write_Sync_Start(count);
-	ret = __real_write(fd, buf, count);
+#if TMIO_PF_ON
+	tmio::posix_pf::forget(fd); // prefetched data of this file may be stale now
+#endif
+#if BW_LIMIT_POSIX_SYNC == 1
+	if (tmio::sync_pace::applies(fd, count))
+		ret = tmio::sync_pace::write_paced(count, [&](size_t done, size_t n)
+										   { return __real_write(fd, static_cast<const char *>(buf) + done, n); });
+	else
+#endif
+		ret = __real_write(fd, buf, count);
 	get_libc_iotrace().Write_Sync_End();
 
 	return (ret);
@@ -1396,7 +1596,15 @@ ssize_t TMIO_DECL(pread)(int fd, void *buf, size_t count, off_t offset)
 	MAP_OR_FAIL(pread);
 
 	get_libc_iotrace().Read_Sync_Start(count, static_cast<off64_t>(offset));
+#if TMIO_PF_ON
+	if (!tmio::posix_pf::try_serve(fd, buf, count, static_cast<off64_t>(offset), true, ret))
+	{
+		ret = __real_pread(fd, buf, count, offset);
+		tmio::posix_pf::after_read(fd, count, static_cast<off64_t>(offset), true, ret);
+	}
+#else
 	ret = __real_pread(fd, buf, count, offset);
+#endif
 	get_libc_iotrace().Read_Sync_End();
 
 	return (ret);
@@ -1409,7 +1617,15 @@ ssize_t TMIO_DECL(pread64)(int fd, void *buf, size_t count, off64_t offset)
 	MAP_OR_FAIL(pread64);
 
 	get_libc_iotrace().Read_Sync_Start(count, offset);
+#if TMIO_PF_ON
+	if (!tmio::posix_pf::try_serve(fd, buf, count, offset, true, ret))
+	{
+		ret = __real_pread64(fd, buf, count, offset);
+		tmio::posix_pf::after_read(fd, count, offset, true, ret);
+	}
+#else
 	ret = __real_pread64(fd, buf, count, offset);
+#endif
 	get_libc_iotrace().Read_Sync_End();
 
 	return (ret);
@@ -1422,7 +1638,16 @@ ssize_t TMIO_DECL(pwrite)(int fd, const void *buf, size_t count, off_t offset)
 	MAP_OR_FAIL(pwrite);
 
 	get_libc_iotrace().Write_Sync_Start(count, static_cast<off64_t>(offset));
-	ret = __real_pwrite(fd, buf, count, offset);
+#if TMIO_PF_ON
+	tmio::posix_pf::forget(fd);
+#endif
+#if BW_LIMIT_POSIX_SYNC == 1
+	if (tmio::sync_pace::applies(fd, count))
+		ret = tmio::sync_pace::write_paced(count, [&](size_t done, size_t n)
+										   { return __real_pwrite(fd, static_cast<const char *>(buf) + done, n, offset + (off_t)done); });
+	else
+#endif
+		ret = __real_pwrite(fd, buf, count, offset);
 	get_libc_iotrace().Write_Sync_End();
 
 	return (ret);
@@ -1435,7 +1660,16 @@ ssize_t TMIO_DECL(pwrite64)(int fd, const void *buf, size_t count, off64_t offse
 	MAP_OR_FAIL(pwrite64);
 
 	get_libc_iotrace().Write_Sync_Start(count, offset);
-	ret = __real_pwrite64(fd, buf, count, offset);
+#if TMIO_PF_ON
+	tmio::posix_pf::forget(fd);
+#endif
+#if BW_LIMIT_POSIX_SYNC == 1
+	if (tmio::sync_pace::applies(fd, count))
+		ret = tmio::sync_pace::write_paced(count, [&](size_t done, size_t n)
+										   { return __real_pwrite64(fd, static_cast<const char *>(buf) + done, n, offset + (off64_t)done); });
+	else
+#endif
+		ret = __real_pwrite64(fd, buf, count, offset);
 	get_libc_iotrace().Write_Sync_End();
 	return (ret);
 }
@@ -1461,8 +1695,36 @@ ssize_t TMIO_DECL(writev)(int fd, const struct iovec *iov, int iovcnt)
 
 	MAP_OR_FAIL(writev);
 
-	get_libc_iotrace().Write_Sync_Start(iovcnt);
-	ret = __real_writev(fd, iov, iovcnt);
+	size_t total = 0;
+	for (int i = 0; i < iovcnt; ++i)
+		total += iov[i].iov_len;
+	get_libc_iotrace().Write_Sync_Start(total);
+#if BW_LIMIT_POSIX_SYNC == 1
+	if (tmio::sync_pace::applies(fd, total))
+		ret = tmio::sync_pace::write_paced(total, [&](size_t done, size_t n)
+										   {
+			// the iovec slice [done, done + n) of the request
+			static thread_local std::vector<struct iovec> sub;
+			sub.clear();
+			size_t pos = 0;
+			for (int i = 0; i < iovcnt && n > 0; ++i)
+			{
+				size_t len = iov[i].iov_len;
+				if (pos + len <= done)
+				{
+					pos += len;
+					continue;
+				}
+				size_t skip = done > pos ? done - pos : 0, take = std::min(len - skip, n);
+				sub.push_back({static_cast<char *>(iov[i].iov_base) + skip, take});
+				n -= take;
+				done += take;
+				pos += len;
+			}
+			return __real_writev(fd, sub.data(), (int)sub.size()); });
+	else
+#endif
+		ret = __real_writev(fd, iov, iovcnt);
 	get_libc_iotrace().Write_Sync_End();
 
 	return (ret);

@@ -62,10 +62,10 @@ int Request::fill_buffer_with_request(void* target_buffer, MPI_Offset requested_
 
     // Copy data from prefetch buffer to 
     std::memcpy(target_buffer_ptr, buffer.get() + copy_start, copy_count);
-    total_read_elements += copy_count;
+    total_read_elements += static_cast<int>(copy_count / type_size);
 
-    // Advance target buffer pointer by copied data
-    target_buffer_ptr = target_buffer_ptr + (copy_count * type_size);
+    // Advance target buffer pointer by copied data (copy_count is in bytes)
+    target_buffer_ptr = target_buffer_ptr + copy_count;
 
     // Upper memory area not covered by  prefetch
     if (fetched_end < requested_end) {
@@ -88,7 +88,8 @@ int Request::fill_buffer_with_request(void* target_buffer, MPI_Offset requested_
     
     // Update total read bytes for MPI_Status
     if(status != MPI_STATUS_IGNORE && status != MPI_STATUSES_IGNORE) {
-        PMPI_Status_set_elements(status, cs.type, total_read_elements);
+        // MPI counts basic elements here, not datatype instances: record the bytes
+        PMPI_Status_set_elements_x(status, MPI_BYTE, static_cast<MPI_Count>(total_read_elements) * type_size);
         status->MPI_ERROR = err;
     }
 
@@ -1012,10 +1013,10 @@ CallSignature Prefetcher::determine_prefetch_signature(CallInfo& call_info, MPI_
     int count = 0;
 
     if constexpr (CONSIDER_PREV_N > 1) {
-        int avg_offset_diff = 0;
+        MPI_Offset avg_offset_diff = 0;
         int avg_count_diff = 0;
         for(int i = 1; i < CONSIDER_PREV_N; i++) {
-            avg_offset_diff += static_cast<int>(call_info.total_offset[i-1]) - static_cast<int>(call_info.total_offset[i]);
+            avg_offset_diff += call_info.total_offset[i-1] - call_info.total_offset[i];
             avg_count_diff += call_info.count[i-1] - call_info.count[i];
         }
 

@@ -31,6 +31,26 @@
 #define BW_LIMIT_POSIX_AIO 0 // set to 1 to enable
 #endif
 
+// Paces blocking POSIX writes (write, pwrite, pwrite64, writev) to regular files
+// that run off the application's critical path, e.g. the background thread of an
+// asynchronous training checkpoint (PyTorch, ...). Writes are split into
+// BW_LIMIT_IOBLOCK pieces and spread so that a write burst (calls closer than
+// TMIO_CKPT_GAP_S) finishes just before the next burst is due: target bandwidth =
+// TOL x bytes of the previous burst / time between the starts of the last two
+// bursts (the first burst is not paced). Needs no io_uring and no MPI-IO.
+// Writes inside an MPI-IO call are never paced here (MPI-IO paces those).
+// Environment:
+//   TMIO_SYNC_PACE    bg  (default) pace writes of threads other than the main thread
+//                     all pace every thread's writes   |  off  disable at run time
+//   TMIO_SYNC_BW_MBS  fixed target in MB/s instead of the learned one
+//   TMIO_CKPT_GAP_S   gap that separates two bursts [s] (0.25)
+//   TMIO_SYNC_PACE_MIN_KB  smaller writes are never paced [KiB] (64)
+// Files in memory (tmpfs, ramfs, e.g. /dev/shm) are never paced; the target is learned
+// only from bursts of at least 1 MiB.
+#ifndef BW_LIMIT_POSIX_SYNC
+#define BW_LIMIT_POSIX_SYNC 0 // set to 1 to enable
+#endif
+
 //* DEBUG Flags
 //*******************************
 #ifndef DEBUG 
