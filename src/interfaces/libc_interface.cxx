@@ -863,12 +863,13 @@ namespace sync_pace
 		double gap;		 // s
 		size_t block;	 // bytes
 		size_t min_write; // smaller writes are never paced (bytes)
+		bool mpiio;		 // also pace blocking MPI-IO writes issued by background threads
 	};
 	inline const Cfg &cfg()
 	{
 		static const Cfg c = []
 		{
-			Cfg r{1, 0.0, 0.25, kBlock, 64 * 1024};
+			Cfg r{1, 0.0, 0.25, kBlock, 64 * 1024, false};
 			if (const char *m = getenv("TMIO_SYNC_PACE"))
 				r.mode = !strcmp(m, "off") ? 0 : !strcmp(m, "all") ? 2 : 1;
 			if (const char *b = getenv("TMIO_SYNC_BW_MBS"))
@@ -877,6 +878,8 @@ namespace sync_pace
 				r.gap = atof(g);
 			if (const char *m = getenv("TMIO_SYNC_PACE_MIN_KB"))
 				r.min_write = (size_t)atol(m) * 1024;
+			if (const char *m = getenv("TMIO_SYNC_PACE_MPIIO"))
+				r.mpiio = !strcmp(m, "1");
 			return r;
 		}();
 		return c;
@@ -901,7 +904,11 @@ namespace sync_pace
 	inline bool applies(int fd, size_t count)
 	{
 		const Cfg &c = cfg();
-		if (c.mode == 0 || count < c.min_write || tmio::in_mpi_io_call)
+		if (c.mode == 0 || count < c.min_write)
+			return false;
+		// writes inside an MPI-IO call are paced by MPI-IO, except blocking ones from a
+		// background thread (e.g. HDF5's async VOL) when TMIO_SYNC_PACE_MPIIO=1
+		if (tmio::in_mpi_io_call && !(c.mpiio && !on_main_thread()))
 			return false;
 		if (c.mode == 1 && on_main_thread())
 			return false;

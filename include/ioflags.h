@@ -45,6 +45,9 @@
 //   TMIO_SYNC_BW_MBS  fixed target in MB/s instead of the learned one
 //   TMIO_CKPT_GAP_S   gap that separates two bursts [s] (0.25)
 //   TMIO_SYNC_PACE_MIN_KB  smaller writes are never paced [KiB] (64)
+//   TMIO_SYNC_PACE_MPIIO   1: also pace blocking MPI-IO writes issued by threads other
+//                     than the main thread, e.g. HDF5's async VOL (off by default;
+//                     the bandwidth-limit MPICH only paces nonblocking MPI-IO)
 // Files in memory (tmpfs, ramfs, e.g. /dev/shm) are never paced; the target is learned
 // only from bursts of at least 1 MiB.
 #ifndef BW_LIMIT_POSIX_SYNC
